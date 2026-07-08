@@ -787,12 +787,25 @@ CREATE TABLE IF NOT EXISTS compression_locks (
     expires_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS reactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    target_event_id TEXT NOT NULL,
+    reaction_event_id TEXT,
+    sender TEXT NOT NULL,
+    reaction_key TEXT NOT NULL,
+    timestamp REAL NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_compression_locks_expires ON compression_locks(expires_at);
+CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(target_event_id);
 """
 
 # Indexes that reference columns added in later schema versions must be
@@ -3511,6 +3524,87 @@ class SessionDB:
             return msg_id
 
         return self._execute_write(_do)
+
+    def add_reaction(
+        self,
+        platform: str,
+        room_id: str,
+        target_event_id: str,
+        sender: str,
+        reaction_key: str,
+        reaction_event_id: str = None,
+        timestamp: Any = None,
+    ) -> int:
+        """
+        Record an inbound reaction (e.g. Matrix ``m.reaction``) on a prior
+        message. Not tied to a session_id — reactions are looked up by
+        ``(platform, room_id, target_event_id)`` rather than through the
+        messages/sessions transcript, since a reaction is metadata on an
+        already-delivered message rather than a new turn in any conversation.
+
+        Returns the reaction row ID.
+        """
+        reaction_timestamp = time.time()
+        if timestamp is not None:
+            try:
+                if hasattr(timestamp, "timestamp"):
+                    reaction_timestamp = float(timestamp.timestamp())
+                else:
+                    reaction_timestamp = float(timestamp)
+            except (TypeError, ValueError):
+                logger.debug("Ignoring invalid explicit reaction timestamp: %r", timestamp)
+
+        def _do(conn):
+            cursor = conn.execute(
+                """INSERT INTO reactions (platform, room_id, target_event_id,
+                   reaction_event_id, sender, reaction_key, timestamp, active)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                (
+                    platform,
+                    room_id,
+                    target_event_id,
+                    reaction_event_id,
+                    sender,
+                    reaction_key,
+                    reaction_timestamp,
+                ),
+            )
+            return cursor.lastrowid
+
+        return self._execute_write(_do)
+
+    def deactivate_reaction(self, reaction_event_id: str) -> bool:
+        """
+        Soft-delete a reaction by its own event_id — called on
+        ``m.room.redaction`` when the redacted event is a reaction (i.e. the
+        user un-reacted). Returns True if an active row was found and
+        deactivated.
+        """
+        def _do(conn):
+            cursor = conn.execute(
+                "UPDATE reactions SET active = 0 WHERE reaction_event_id = ? AND active = 1",
+                (reaction_event_id,),
+            )
+            return cursor.rowcount > 0
+
+        return self._execute_write(_do)
+
+    def get_latest_reaction(
+        self, platform: str, room_id: str, target_event_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Most recent active reaction on a given event, or None."""
+        row = self._conn.execute(
+            """SELECT sender, reaction_key, timestamp FROM reactions
+               WHERE platform = ? AND room_id = ? AND target_event_id = ?
+                 AND active = 1
+               ORDER BY timestamp DESC LIMIT 1""",
+            (platform, room_id, target_event_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if isinstance(row, sqlite3.Row):
+            return {"sender": row["sender"], "key": row["reaction_key"], "timestamp": row["timestamp"]}
+        return {"sender": row[0], "key": row[1], "timestamp": row[2]}
 
     def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.

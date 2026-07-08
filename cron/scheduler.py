@@ -237,7 +237,7 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_dispatch
+from cron.jobs import get_due_jobs, mark_job_run, save_job_output, save_job_delivery_info, advance_next_run, claim_dispatch
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -1305,7 +1305,10 @@ def _is_channel_dm_topic(
     return is_channel
 
 
-def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Optional[str]:
+def _deliver_result(
+    job: dict, content: str, adapters=None, loop=None,
+    collect_delivered_events: Optional[list] = None,
+) -> Optional[str]:
     """
     Deliver job output to the configured target(s) (origin chat, specific platform, etc.).
 
@@ -1315,7 +1318,23 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
     the adapter path fails or is unavailable.
 
     Returns None on success, or an error string on failure.
+
+    ``collect_delivered_events``, if a list is passed, gets a
+    ``{"platform", "chat_id", "thread_id", "event_id"}`` dict appended for
+    each target that confirmed a platform-side message/event ID (currently
+    only Matrix's live-adapter path populates ``event_id`` — see
+    ``save_job_delivery_info``). Deliberately an output *parameter* rather
+    than a second return value: this function's ``Optional[str]`` return is
+    asserted directly across ~50 existing call sites in
+    ``tests/cron/test_scheduler.py`` (many via
+    ``patch(..., return_value=None)``), so changing the return shape would
+    require touching all of them for a feature only one caller needs. Callers
+    that don't pass a list get identical behavior to before this parameter
+    existed.
     """
+    if collect_delivered_events is None:
+        collect_delivered_events = []
+
     targets = _resolve_delivery_targets(job)
     if not targets:
         deliver_value = _normalize_deliver_value(job.get("deliver", "local"))
@@ -1755,6 +1774,23 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 if adapter_ok:
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
+                    # Record the platform's message/event ID when the adapter
+                    # confirmed one (send_result is None in the "assume
+                    # delivered" in-flight-timeout branch above — nothing to
+                    # record there, which is fine, this is best-effort).
+                    if send_result is not None:
+                        event_id = (
+                            send_result.get("message_id")
+                            if isinstance(send_result, dict)
+                            else getattr(send_result, "message_id", None)
+                        )
+                        if event_id:
+                            collect_delivered_events.append({
+                                "platform": platform_name,
+                                "chat_id": chat_id,
+                                "thread_id": thread_id,
+                                "event_id": str(event_id),
+                            })
                     # Seed the thread session only now that delivery into it
                     # succeeded (deferred from thread-open above).
                     if opened_thread_id and not thread_seeded:
@@ -1865,6 +1901,19 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 continue
 
             logger.info("Job '%s': delivered to %s:%s", job["id"], platform_name, chat_id)
+            if result:
+                event_id = (
+                    result.get("message_id")
+                    if isinstance(result, dict)
+                    else getattr(result, "message_id", None)
+                )
+                if event_id:
+                    collect_delivered_events.append({
+                        "platform": platform_name,
+                        "chat_id": chat_id,
+                        "thread_id": thread_id,
+                        "event_id": str(event_id),
+                    })
             _maybe_mirror_cron_delivery(
                 job, platform_name, chat_id, mirror_text,
                 thread_id=thread_id, user_id=origin_user_id,
@@ -3351,8 +3400,16 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                 should_deliver = False
 
             if should_deliver:
+                delivered_events: list = []
                 try:
-                    delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
+                    delivery_error = _deliver_result(
+                        job, deliver_content, adapters=adapters, loop=loop,
+                        collect_delivered_events=delivered_events,
+                    )
+                    if delivered_events:
+                        save_job_delivery_info(
+                            job["id"], output_file.stem, delivered_events
+                        )
                 except Exception as de:
                     delivery_error = str(de)
                     logger.error("Delivery failed for job %s: %s", job["id"], de)

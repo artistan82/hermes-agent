@@ -34,6 +34,7 @@ def _stub_mautrix():
         REACTION = "m.reaction"
         ROOM_ENCRYPTED = "m.room.encrypted"
         ROOM_NAME = "m.room.name"
+        ROOM_REDACTION = "m.room.redaction"
 
     class PaginationDirection:
         BACKWARD = "b"

@@ -1853,6 +1853,13 @@ def _prune_job_output(job_output_dir: Path, keep: int) -> int:
             deleted += 1
         except OSError as exc:
             logger.debug("Failed to prune cron output %s: %s", stale.name, exc)
+        # Delivery-info sidecar (see save_job_delivery_info) shares this run's
+        # timestamp stem — prune it alongside its .md so it never outlives
+        # the output it describes.
+        try:
+            stale.with_suffix(".delivery.json").unlink(missing_ok=True)
+        except OSError:
+            pass
     return deleted
 
 
@@ -1885,6 +1892,53 @@ def save_job_output(job_id: str, output: str):
     _prune_job_output(job_output_dir, _cron_output_keep())
 
     return output_file
+
+
+def save_job_delivery_info(job_id: str, timestamp_stem: str, delivered_events: list) -> None:
+    """
+    Save delivery metadata (platform message/event IDs) for a job run, as a
+    sidecar next to that run's ``<timestamp>.md`` output.
+
+    Kept as a *separate* file rather than appended to the ``.md`` output:
+    ``## Response`` in that file is parsed by external consumers (e.g. the
+    volition skill's cron-output backfill) as "everything after this marker
+    is the literal delivered message text" — appending a delivery section
+    after it would corrupt that parse. Delivery also isn't known until after
+    ``save_job_output`` has already written and closed that file (the
+    platform's event_id only exists once the send call returns), so this is
+    necessarily a second, later write rather than something foldable into
+    the first.
+
+    ``timestamp_stem`` must match the stem `save_job_output` used for this
+    run (i.e. ``output_file.stem``) so the two files correlate. Silently
+    no-ops on any failure, including an empty *delivered_events* — delivery
+    metadata is a nice-to-have that must never affect the job run itself.
+    """
+    if not delivered_events:
+        return
+    try:
+        job_output_dir = _job_output_dir(job_id)
+        job_output_dir.mkdir(parents=True, exist_ok=True)
+        _secure_dir(job_output_dir)
+        sidecar_file = job_output_dir / f"{timestamp_stem}.delivery.json"
+        payload = json.dumps({"delivered_events": delivered_events}, indent=2)
+
+        fd, tmp_path = tempfile.mkstemp(dir=str(job_output_dir), suffix='.tmp', prefix='.delivery_')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp_path, sidecar_file)
+            _secure_file(sidecar_file)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except Exception as exc:
+        logger.debug("Failed to save delivery info for job %s: %s", job_id, exc)
 
 
 # =============================================================================

@@ -90,6 +90,7 @@ except ImportError:
         REACTION = "m.reaction"
         ROOM_ENCRYPTED = "m.room.encrypted"
         ROOM_NAME = "m.room.name"
+        ROOM_REDACTION = "m.room.redaction"
 
     EventType = _EventTypeStub  # type: ignore[misc,assignment]
 
@@ -1467,6 +1468,11 @@ class MatrixAdapter(BasePlatformAdapter):
         client.add_event_handler(
             EventType.REACTION,
             self._on_reaction,
+            wait_sync=True,
+        )
+        client.add_event_handler(
+            EventType.ROOM_REDACTION,
+            self._on_room_redaction,
             wait_sync=True,
         )
         client.add_event_handler(
@@ -3318,6 +3324,77 @@ class MatrixAdapter(BasePlatformAdapter):
                         reply_to=reacts_to,
                     )
                 return
+
+            # Not a response to a known approval/model-picker prompt.
+            # Persist it anyway so processes outside this live gateway (e.g.
+            # cron watchers) can look up "did anyone react to event X" later
+            # — those only ever see ciphertext over the REST API in E2EE
+            # rooms, so this is their only path to reaction data.
+            if reacts_to and key:
+                self._persist_reaction(
+                    room_id, reacts_to, event_id, sender, key,
+                    _matrix_event_timestamp_seconds(event),
+                )
+
+    def _persist_reaction(
+        self, room_id: str, target_event_id: str, reaction_event_id: str,
+        sender: str, key: str, timestamp: float,
+    ) -> None:
+        """Best-effort write of a decrypted reaction into the reactions table.
+
+        Never raises — a failure here must not affect message handling.
+        """
+        try:
+            from hermes_state import SessionDB
+
+            db = SessionDB()
+            try:
+                db.add_reaction(
+                    platform="matrix",
+                    room_id=room_id,
+                    target_event_id=target_event_id,
+                    sender=sender,
+                    reaction_key=key,
+                    reaction_event_id=reaction_event_id,
+                    timestamp=timestamp or time.time(),
+                )
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.debug("Matrix: failed to persist reaction %s: %s", reaction_event_id, exc)
+
+    async def _on_room_redaction(self, event: Any) -> None:
+        """Deactivate any persisted reaction row a redaction targets.
+
+        Matrix room versions <11 carry the redacted event_id in the
+        top-level ``redacts`` field; v11+ moved it into ``content.redacts``.
+        Check both defensively since behavior can vary by mautrix version /
+        room version. This only affects rows written by ``_persist_reaction``
+        — it does not (and does not need to) touch approval/model-picker
+        prompts, which resolve and get redacted through their own dedicated
+        flow (``_redact_bot_approval_reactions`` etc.).
+        """
+        redacted_event_id = str(getattr(event, "redacts", "") or "")
+        if not redacted_event_id:
+            content = getattr(event, "content", None)
+            if isinstance(content, dict):
+                redacted_event_id = str(content.get("redacts", "") or "")
+        if not redacted_event_id:
+            return
+
+        try:
+            from hermes_state import SessionDB
+
+            db = SessionDB()
+            try:
+                db.deactivate_reaction(redacted_event_id)
+            finally:
+                db.close()
+        except Exception as exc:
+            logger.debug(
+                "Matrix: failed to process redaction of %s: %s",
+                redacted_event_id, exc,
+            )
 
     def _matrix_prompt_expired(self, prompt: Any) -> bool:
         expires_at = getattr(prompt, "expires_at", None)
